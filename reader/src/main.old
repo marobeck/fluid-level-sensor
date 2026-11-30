@@ -1,0 +1,27 @@
+#include <Arduino.h>
+#include <CapacitiveSensor.h>
+
+/**! DEPRECIATED
+ * Uses CapacitiveSensor ardueno library to read from a capacitor.
+ */
+
+// send pin = D4, receive pin = D2
+CapacitiveSensor cs(4, 2);
+
+const int R = 1000000; // resistance in ohms
+const float SLOPE = 10.0;
+const float OFFSET = 200.0;
+
+void setup()
+{
+  Serial.begin(9600);
+  // Disable auto-recalibration so a fixed capacitor reads steadily
+  cs.set_CS_AutocaL_Millis(0xFFFFFFFF);
+}
+
+void loop()
+{
+  long reading = cs.capacitiveSensor(30); // 30 samples per reading
+  Serial.println(reading);
+  delay(100);
+}
