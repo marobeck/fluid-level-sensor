@@ -1,0 +1,17 @@
+{
+	"folders": [
+		{
+			"name": "fluid_level_sensor",
+			"path": "."
+		},
+		{
+			"name": "reader",
+			"path": "reader"
+		},
+		{
+			"name": "logger",
+			"path": "logger"
+		}
+	],
+	"settings": {}
+}
