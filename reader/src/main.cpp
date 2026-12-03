@@ -1,19 +1,28 @@
 #include <Arduino.h>
+#include <util/atomic.h>
+#include "protocol.h"
 
-/** Reader
- * Uses the ATmega328 IC's timer interrupt mode to measure capacitance charge rate
- * Measures microseconds the capacitor takes to reach a 1.1V bandgap
+/** Reader (Pro Mini 3.3V/8MHz)
+ * Uses the ATmega328 comparator + Timer1 input capture to measure how long the
+ * probe takes to charge to the 1.1V bandgap. Sits idle listening on the RS-485
+ * bus; when the logger sends a valid request it measures and replies.
+ *
+ * NOTE: Serial (D0/D1) is the RS-485 port. Never print debug text on it.
  */
 
 const uint8_t SEND_PIN = 4;	 // D4
 const uint8_t SENSE_PIN = 7; // AIN1
+const uint8_t DE_PIN = 2;	 // MAX3485 EN (high = transmit)
 
-// To be modified by the AIN1 comparitor
+constexpr uint8_t SAMPLES = 64;
+constexpr uint32_t FRAME_GAP_MS = 50; // drop a half-received request after this
+
+// 30ms timeout. Timer1 runs at F_CPU/8, so ticks = (F_CPU/8/1000) * 30 = 30000 at 8MHz
+constexpr uint16_t TIMEOUT_TICKS = (F_CPU / 8 / 1000UL) * 30;
+
+// Modified by the capture ISR
 volatile uint16_t capTime;
 volatile bool captured;
-
-const uint16_t TIMEOUT = 30 * 16000;		   // 30ms timeout at 16MHz
-const float US_PER_TICK = 8.0f * 1e6f / F_CPU; // computed once
 
 // On time 1 capture event we assign these values to the timer registers
 ISR(TIMER1_CAPT_vect)
@@ -32,9 +41,21 @@ void setupComparator()
 	TIMSK1 = (1 << ICIE1); // Enable capture interrupt
 }
 
-uint16_t measureOnce()
+// 16-bit timer reads share a temp register with the ISR's ICR1 read, so guard it
+static uint16_t readTimer1()
 {
-	// Discharge: breifly drive both ends of the RC low
+	uint16_t v;
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+	{
+		v = TCNT1;
+	}
+	return v;
+}
+
+// Returns false on timeout
+bool measureOnce(uint16_t &ticks)
+{
+	// Discharge: briefly drive both ends of the RC low
 	pinMode(SENSE_PIN, OUTPUT);
 	digitalWrite(SENSE_PIN, LOW);
 	digitalWrite(SEND_PIN, LOW);
@@ -50,37 +71,118 @@ uint16_t measureOnce()
 	digitalWrite(SEND_PIN, HIGH);
 	interrupts(); // Begin ISR
 
+	bool ok = true;
 	while (!captured)
 	{
-		if (TCNT1 > TIMEOUT)
+		if (readTimer1() > TIMEOUT_TICKS)
 		{
-			Serial.println("Error: Timeout");
-			return 0; // Timeout
+			ok = false;
+			break;
 		}
 	}
 
-	return capTime;
+	// Park the drive pin low so the probe isn't left biased between measurements
+	digitalWrite(SEND_PIN, LOW);
+
+	if (ok)
+	{
+		ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+		{
+			ticks = capTime;
+		}
+	}
+	return ok;
+}
+
+// Takes SAMPLES measurements
+uint8_t measureAll(uint32_t &sum, uint8_t &count)
+{
+	sum = 0;
+	count = 0;
+	for (uint8_t i = 0; i < SAMPLES; i++)
+	{
+		uint16_t t;
+		if (!measureOnce(t))
+		{
+			return proto::STATUS_SENSOR_TIMEOUT;
+		}
+		sum += t;
+		count++;
+	}
+	return proto::STATUS_OK;
+}
+
+void sendResponse(uint8_t seq, uint8_t status, uint8_t count, uint32_t sum)
+{
+	uint8_t resp[proto::RESPONSE_LEN];
+	resp[0] = proto::START;
+	resp[1] = proto::TYPE_RESPONSE;
+	resp[2] = seq;
+	resp[3] = status;
+	resp[4] = count;
+	resp[5] = (uint8_t)(sum);
+	resp[6] = (uint8_t)(sum >> 8);
+	resp[7] = (uint8_t)(sum >> 16);
+	resp[8] = (uint8_t)(sum >> 24);
+	resp[9] = proto::crc8(resp, proto::RESPONSE_LEN - 1);
+
+	digitalWrite(DE_PIN, HIGH); // take the bus
+	Serial.write(resp, sizeof(resp));
+	Serial.flush();			   // wait until the last bit has left
+	digitalWrite(DE_PIN, LOW); // back to listening
+}
+
+void handleRequest(const uint8_t *req)
+{
+	// Bad checksum or wrong type: stay silent, the logger will time out and retry
+	if (proto::crc8(req, proto::REQUEST_LEN - 1) != req[proto::REQUEST_LEN - 1])
+		return;
+	if (req[1] != proto::TYPE_REQUEST)
+		return;
+
+	uint32_t sum;
+	uint8_t count;
+	uint8_t status = measureAll(sum, count);
+	sendResponse(req[2], status, count, sum);
 }
 
 void setup()
 {
-	Serial.begin(9600);
+	pinMode(DE_PIN, OUTPUT);
+	digitalWrite(DE_PIN, LOW); // receive by default
 	pinMode(SEND_PIN, OUTPUT);
+	digitalWrite(SEND_PIN, LOW);
+
+	Serial.begin(9600);
 	setupComparator();
 }
 
 void loop()
 {
-	// Running average
-	uint32_t sum = 0;
-	const uint8_t N = 64;
-	for (uint8_t i = 0; i < N; i++)
+	static uint8_t buf[proto::REQUEST_LEN];
+	static uint8_t idx = 0;
+	static uint32_t lastByteMs = 0;
+
+	while (Serial.available())
 	{
-		sum += measureOnce();
+		uint8_t b = Serial.read(); // Get byte from serial
+		lastByteMs = millis();
+
+		if (idx == 0 && b != proto::START)
+			continue; // resync: wait for a start byte
+
+		buf[idx++] = b;
+		// Once we gathered all bytes from the  requester we can handle it
+		if (idx == proto::REQUEST_LEN)
+		{
+			idx = 0;
+			handleRequest(buf);
+		}
 	}
 
-	float ticks = sum / (float)N;
-	float micros_val = ticks * US_PER_TICK; // Microseconds
-	Serial.println(micros_val, 3);
-	delay(100);
+	// Partial frame went stale (noise or a cut-off request): start over
+	if (idx > 0 && millis() - lastByteMs > FRAME_GAP_MS)
+	{
+		idx = 0;
+	}
 }
