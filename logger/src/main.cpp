@@ -17,7 +17,7 @@
  *   h        read high point
  *   m        read sensor length (mm)
  *   R        read most recent raw value (charge time, us)
- *   P        read most recent level as 0-255
+ *   P        read most recent level %
  *   M        read most recent level in mm
  *   ?        list commands
  *
@@ -399,7 +399,7 @@ void ShowFreeSpace()
 static void printHelp()
 {
 	Serial.println("Commands: L set low | H set high | S<mm> set length | l h m read low/high/length");
-	Serial.println("          R raw | P level 0-255 | M level mm | ? help");
+	Serial.println("          R raw | P level % | M level mm | C SD card space | ? help");
 }
 
 static void runCommand(char cmd, const char *arg)
@@ -449,13 +449,13 @@ static void runCommand(char cmd, const char *arg)
 		break;
 	case 'P':
 		if (latestLevel(fraction, mm))
-			Serial.printf("Level: %d / 255\n", (int)lround(fraction * 255.0));
+			Serial.printf("Level: %.2f%%\n", fraction * 100.0);
 		break;
 	case 'M':
 		if (latestLevel(fraction, mm))
 			Serial.printf("Level: %.2f mm\n", mm);
 		break;
-	case 'c': // SD Card storage left
+	case 'C': // SD Card storage left
 		ShowFreeSpace();
 		break;
 	case '?':
@@ -589,7 +589,7 @@ Fault writeRow(double rawUs)
 		return Fault::SD_CARD;
 	}
 
-	Serial.println(line); //? Debug
+	// Serial.println(line); //? Debug
 	return Fault::NONE;
 }
 
